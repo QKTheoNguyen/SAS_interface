@@ -1,0 +1,43 @@
+services:
+  sas-interface:
+    build:
+      context: .
+      args:
+        APP_UID: ${SAS_UID:-1007}
+        APP_GID: ${SAS_GID:-1007}
+    ports:
+      - "127.0.0.1:8080:8000"
+    gpus: all
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cpus: 8
+    mem_limit: 40g
+    pids_limit: 512
+    shm_size: 2gb
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=1g
+    environment:
+      SAS_CONFIG: /workspace/config.docker.yaml
+      SAS_MODELS_DIR: /workspace/models
+      SAS_USER: ${SAS_USER:-}
+      SAS_PASSWORD: ${SAS_PASSWORD:-}
+      HF_HOME: /cache/huggingface
+      TORCH_HOME: /cache/torch
+      UV_CACHE_DIR: /cache/uv
+      NUMBA_CACHE_DIR: /cache/numba
+      UV_NO_SYNC: "1"
+      TMPDIR: /tmp
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./models:/workspace/models:ro
+      - ./third_party/Voice-Privacy-Challenge-2026/exp:/workspace/third_party/Voice-Privacy-Challenge-2026/exp:ro
+      - ./logs:/workspace/logs
+      - ./.cache/huggingface:/cache/huggingface
+      - ./hub:/cache/torch
+      - ./.cache/uv:/cache/uv
+      - ./.cache/numba:/cache/numba
+    stop_grace_period: 60s
