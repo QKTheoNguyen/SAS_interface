@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import io
 import json
+import os
 import struct
 import sys
 import time
@@ -23,8 +25,9 @@ import soundfile as sf
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REFS = REPO_ROOT / "models/streamvoiceanon/references"
-SOURCE = REFS / "M_1571.flac"
-TARGETS = [REFS / "F_192.flac", REFS / "F_3513.flac", REFS / "F_7754.flac"]  # same-ish total ~48 s for kNN-VC
+REFERENCE_CLIPS = sorted(REFS.glob("*.flac"))
+SOURCE = next((p for p in REFERENCE_CLIPS if p.name.startswith("M_")), REFERENCE_CLIPS[0])
+TARGETS = [p for p in REFERENCE_CLIPS if p != SOURCE][:3]  # same-ish total ~30 s for kNN-VC
 
 
 def default_params(spec: dict) -> dict:
@@ -50,13 +53,15 @@ def wait_ready(client: httpx.Client, timeout: float) -> list[dict]:
         time.sleep(5)
 
 
-async def stream_once(base_url: str, model: str, task: str, params: dict, targets: list[Path]) -> dict:
+async def stream_once(
+    base_url: str, model: str, task: str, params: dict, targets: list[Path], headers: dict[str, str] | None = None
+) -> dict:
     """Stream SOURCE through the gateway at real-time pace, like the browser does."""
     from websockets.asyncio.client import connect
 
     audio, sr = sf.read(SOURCE, dtype="float32")
     url = base_url.replace("http", "ws", 1) + f"/api/models/{model}/stream"
-    async with connect(url, max_size=None) as ws:
+    async with connect(url, max_size=None, additional_headers=headers) as ws:
         await ws.send(json.dumps({"type": "start", "task": task, "params": params, "n_targets": len(targets)}))
         for t in targets:
             await ws.send(t.read_bytes())
@@ -112,10 +117,19 @@ def main() -> None:
     parser.add_argument("--load-timeout", type=float, default=900)
     args = parser.parse_args()
 
+    username, password = os.environ.get("SAS_USER"), os.environ.get("SAS_PASSWORD")
+    if bool(username) != bool(password):
+        sys.exit("Set both SAS_USER and SAS_PASSWORD to authenticate the smoke test")
+    auth = (username, password) if username and password else None
+    ws_headers = None
+    if auth:
+        token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+        ws_headers = {"Authorization": f"Basic {token}"}
+
     out_dir = REPO_ROOT / "logs/smoke"
     out_dir.mkdir(parents=True, exist_ok=True)
     failures = 0
-    with httpx.Client(base_url=args.url, timeout=600) as client:
+    with httpx.Client(base_url=args.url, timeout=600, auth=auth) as client:
         for model in wait_ready(client, args.load_timeout):
             for task, spec in model["tasks"].items():
                 label = f"{model['name']:16} {task:17}"
@@ -126,7 +140,9 @@ def main() -> None:
                 targets = TARGETS if spec.get("target_voice", "none") == "required" else []
                 if "streaming" in model["modes"]:
                     try:
-                        r = asyncio.run(stream_once(args.url, model["name"], task, default_params(spec), targets))
+                        r = asyncio.run(
+                            stream_once(args.url, model["name"], task, default_params(spec), targets, ws_headers)
+                        )
                     except Exception as exc:
                         print(f"FAIL {label} streaming: {type(exc).__name__}: {exc}")
                         failures += 1

@@ -188,6 +188,11 @@ async function fetchJson(url) {
   return res.json();
 }
 
+const apiBase = location.pathname.endsWith("/studio/")
+  ? new URL("../", location.href)
+  : new URL("./", location.href);
+const apiUrl = (path) => new URL(path, apiBase);
+
 const compatibleModels = () =>
   state.models.filter((m) => m.tasks[state.task] && m.modes.includes(state.mode));
 
@@ -278,7 +283,7 @@ async function choicesFor(model, param) {
   if (param.choices_from !== "worker" || model.status !== "ready") return options;
   const key = `${model.name}/${param.name}`;
   if (!state.choicesCache[key]) {
-    state.choicesCache[key] = fetchJson(`/api/models/${model.name}/choices/${param.name}`).then((r) => r.choices);
+    state.choicesCache[key] = fetchJson(apiUrl(`api/models/${model.name}/choices/${param.name}`)).then((r) => r.choices);
   }
   try {
     return [...options, ...(await state.choicesCache[key])];
@@ -313,7 +318,7 @@ function svgEl(tag, attrs = {}) {
 
 async function createSpeakerMap(model, param, value, update) {
   const key = `${model.name}/speakers`;
-  state.choicesCache[key] ??= fetchJson(`/api/models/${model.name}/speakers`);
+  state.choicesCache[key] ??= fetchJson(apiUrl(`api/models/${model.name}/speakers`));
   let meta;
   try {
     meta = await state.choicesCache[key];
@@ -359,7 +364,7 @@ async function createSpeakerMap(model, param, value, update) {
   function select(id, play = false) {
     selected = id;
     update(id);
-    if (play) playPreview(`/api/models/${model.name}/speakers/${encodeURIComponent(id)}.flac`);
+    if (play) playPreview(apiUrl(`api/models/${model.name}/speakers/${encodeURIComponent(id)}.flac`));
     draw();
   }
 
@@ -685,7 +690,7 @@ function fillMetricSelect(select, models) {
 
 async function refreshMetricOptions() {
   try {
-    const options = await fetchJson("/api/metrics/options");
+    const options = await fetchJson(apiUrl("api/metrics/options"));
     fillMetricSelect($("metric-speaker"), options.speaker_encoders);
     fillMetricSelect($("metric-ser"), options.ser_models);
     fillMetricSelect($("metric-f0"), options.f0_trackers);
@@ -799,7 +804,7 @@ async function computeMetrics() {
   status.textContent = "Computing…";
   $("compute-metrics").disabled = true;
   try {
-    const res = await fetch("/api/metrics/compute", { method: "POST", body: form });
+    const res = await fetch(apiUrl("api/metrics/compute"), { method: "POST", body: form });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `${res.status} ${res.statusText}`);
     const r = await res.json();
     const tiles = [];
@@ -883,7 +888,7 @@ function fillPiiSelect(select, models, { streaming = false } = {}) {
 async function refreshPiiOptions() {
   const status = $("pii-status");
   try {
-    const options = await fetchJson("/api/pii/options");
+    const options = await fetchJson(apiUrl("api/pii/options"));
     state.piiOptions = options;
     fillPiiSelect($("pii-asr"), options.asr_models);
     fillPiiSelect($("pii-detector"), options.pii_models);
@@ -1061,7 +1066,7 @@ async function runPii() {
   status.textContent = "Detecting…";
   $("run-pii").disabled = true;
   try {
-    const res = await fetch("/api/pii/obfuscate", { method: "POST", body: form });
+    const res = await fetch(apiUrl("api/pii/obfuscate"), { method: "POST", body: form });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `${res.status} ${res.statusText}`);
     const r = await res.json();
     const bytes = Uint8Array.from(atob(r.audio_b64), (c) => c.charCodeAt(0));
@@ -1618,7 +1623,7 @@ async function run() {
   const started = performance.now();
   const tick = setInterval(() => (status.textContent = `Running ${m.label}… ${formatSeconds((performance.now() - started) / 1000)}`), 200);
   try {
-    const res = await fetch(`/api/models/${m.name}/convert`, { method: "POST", body: form });
+    const res = await fetch(apiUrl(`api/models/${m.name}/convert`), { method: "POST", body: form });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `${res.status} ${res.statusText}`);
     const compute = res.headers.get("X-Compute-Seconds");
     showResult({
@@ -1655,7 +1660,7 @@ async function onSelectionChange() {
 
 async function refreshModels() {
   try {
-    state.models = await fetchJson("/api/models");
+    state.models = await fetchJson(apiUrl("api/models"));
   } catch (err) {
     $("model-info").textContent = `Gateway error: ${err.message}`;
     return;
@@ -1667,7 +1672,7 @@ async function refreshModels() {
 }
 
 async function init() {
-  state.config = await fetchJson("/api/config").catch(() => state.config);
+  state.config = await fetchJson(apiUrl("api/config")).catch(() => state.config);
   const sourceInput = createAudioInput({ onChange: (v) => ((state.source = v), updateRunButton()) });
   $("source-input").append(sourceInput.root);
 

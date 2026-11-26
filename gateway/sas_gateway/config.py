@@ -18,6 +18,7 @@ class Config:
     port: int = 8000
     max_input_seconds: float = 60.0
     max_stream_seconds: float = 300.0
+    max_concurrent_requests: int = 2
     workers: dict[str, str] = field(default_factory=dict)  # name -> base URL
     models_dir: Path = Path(os.environ.get("SAS_MODELS_DIR", REPO_ROOT / "models"))
 
@@ -42,6 +43,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         port=int(os.environ.get("SAS_PORT", gateway.get("port", 8000))),
         max_input_seconds=float(gateway.get("max_input_seconds", 60)),
         max_stream_seconds=float(gateway.get("max_stream_seconds", 300)),
+        max_concurrent_requests=int(gateway.get("max_concurrent_requests", 2)),
         workers=workers,
     )
 

@@ -66,8 +66,12 @@ export class LiveStream {
 
   async start() {
     const { model, task, params, targets } = this.opts;
-    const scheme = location.protocol === "https:" ? "wss" : "ws";
-    this.ws = new WebSocket(`${scheme}://${location.host}/api/models/${model}/stream`);
+    const apiBase = location.pathname.endsWith("/studio/")
+      ? new URL("../", location.href)
+      : new URL("./", location.href);
+    const streamUrl = new URL(`api/models/${model}/stream`, apiBase);
+    streamUrl.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    this.ws = new WebSocket(streamUrl);
     this.ws.binaryType = "arraybuffer";
     await new Promise((resolve, reject) => {
       this.ws.onopen = resolve;

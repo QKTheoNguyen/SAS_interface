@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
 import io
 import json
+import os
 import struct
+import hashlib
+import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any
 
 import httpx
 import soundfile as sf
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from websockets.asyncio.client import connect as ws_connect
@@ -34,12 +40,124 @@ METRICS_WORKER = "metrics"  # serves /metrics/* instead of models (workers/commo
 PII_WORKER = "pii"  # serves /pii/* (workers/common/sas_worker/pii_server.py), own env: workers/pii
 # Conversions of a 60 s clip on a slow GPU (or CPU) can take minutes.
 CONVERT_TIMEOUT = httpx.Timeout(600.0, connect=5.0)
+BUSY_DETAIL = "Server is busy. Please try again shortly."
+SESSION_COOKIE = "sas_session"
+SESSION_MAX_AGE = 8 * 60 * 60
+
+
+class BasicAuthMiddleware:
+    def __init__(self, app, username: str, password: str):
+        self.app = app
+        self.username = username.encode("utf-8")
+        self.password = password.encode("utf-8")
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        authenticated = self._basic_auth(headers.get(b"authorization", b""))
+        cookie_header = headers.get(b"cookie", b"").decode("latin-1")
+        session_authenticated = self._valid_session(cookie_header)
+
+        if authenticated or session_authenticated:
+            if authenticated and scope["type"] == "http":
+                forwarded_proto = headers.get(b"x-forwarded-proto", b"").lower()
+                secure = scope.get("scheme") == "https" or forwarded_proto == b"https"
+                cookie = f"{SESSION_COOKIE}={self._new_session()}; Max-Age={SESSION_MAX_AGE}; Path=/; HttpOnly; SameSite=Strict"
+                if secure:
+                    cookie += "; Secure"
+
+                async def send_with_cookie(message) -> None:
+                    if message["type"] == "http.response.start":
+                        message = dict(message)
+                        message["headers"] = [*message.get("headers", []), (b"set-cookie", cookie.encode("ascii"))]
+                    await send(message)
+
+                await self.app(scope, receive, send_with_cookie)
+            else:
+                await self.app(scope, receive, send)
+            return
+
+        if scope["type"] == "http":
+            response = Response(
+                "Authentication required",
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="SAS Interface"'},
+            )
+            await response(scope, receive, send)
+        else:
+            await send({"type": "websocket.close", "code": 4401, "reason": "Authentication required"})
+
+    def _basic_auth(self, authorization: bytes) -> bool:
+        scheme, _, credentials = authorization.partition(b" ")
+        if scheme.lower() != b"basic":
+            return False
+        try:
+            supplied = base64.b64decode(credentials, validate=True)
+            username, separator, password = supplied.partition(b":")
+            return bool(separator) and hmac.compare_digest(username, self.username) and hmac.compare_digest(
+                password, self.password
+            )
+        except ValueError:
+            return False
+
+    def _new_session(self) -> str:
+        expires = str(int(time.time()) + SESSION_MAX_AGE)
+        payload = self.username + b":" + expires.encode("ascii")
+        signature = hmac.new(self.password, payload, hashlib.sha256).hexdigest()
+        return f"{expires}.{signature}"
+
+    def _valid_session(self, cookie_header: str) -> bool:
+        cookies = SimpleCookie()
+        try:
+            cookies.load(cookie_header)
+        except CookieError:
+            return False
+        morsel = cookies.get(SESSION_COOKIE)
+        if morsel is None:
+            return False
+        expires, separator, signature = morsel.value.partition(".")
+        if not separator:
+            return False
+        try:
+            expiry = int(expires)
+        except ValueError:
+            return False
+        now = int(time.time())
+        if not now < expiry <= now + SESSION_MAX_AGE:
+            return False
+        payload = self.username + b":" + expires.encode("ascii")
+        expected = hmac.new(self.password, payload, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(signature, expected)
+
+
+class RequestCapacity:
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.active = 0
+        self.lock = asyncio.Lock()
+
+    async def acquire(self) -> bool:
+        async with self.lock:
+            if self.active >= self.limit:
+                return False
+            self.active += 1
+            return True
+
+    async def release(self) -> None:
+        async with self.lock:
+            self.active -= 1
 
 
 def create_app(config: Config | None = None, on_ready: Callable[[], None] | None = None) -> FastAPI:
     config = config or load_config()
+    if config.max_concurrent_requests < 1:
+        raise ValueError("max_concurrent_requests must be at least 1")
     manifests = load_manifests(config)
     client = httpx.AsyncClient()
+    request_capacity = RequestCapacity(config.max_concurrent_requests)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -49,6 +167,19 @@ def create_app(config: Config | None = None, on_ready: Callable[[], None] | None
         await client.aclose()
 
     app = FastAPI(title="SAS_interface", lifespan=lifespan)
+    username, password = os.environ.get("SAS_USER"), os.environ.get("SAS_PASSWORD")
+    if username or password:
+        if not username or not password:
+            raise RuntimeError("Set both SAS_USER and SAS_PASSWORD to enable Basic auth")
+        app.add_middleware(BasicAuthMiddleware, username=username, password=password)
+
+    async def conversion_slot():
+        if not await request_capacity.acquire():
+            raise HTTPException(429, BUSY_DETAIL, headers={"Retry-After": "5"})
+        try:
+            yield
+        finally:
+            await request_capacity.release()
 
     async def worker_health(worker: str) -> dict[str, Any] | None:
         try:
@@ -151,7 +282,7 @@ def create_app(config: Config | None = None, on_ready: Callable[[], None] | None
                 413, f"{label} is {info.duration:.1f} s; the limit is {config.max_input_seconds:.0f} s (config.yaml)."
             )
 
-    @app.post("/api/models/{name}/convert")
+    @app.post("/api/models/{name}/convert", dependencies=[Depends(conversion_slot)])
     async def convert(
         name: str,
         task: str = Form(...),
@@ -300,6 +431,10 @@ def create_app(config: Config | None = None, on_ready: Callable[[], None] | None
             await ws.send_json({"type": "error", "detail": f"Model {name!r} does not support streaming"})
             await ws.close()
             return
+        if not await request_capacity.acquire():
+            await ws.send_json({"type": "error", "detail": BUSY_DETAIL})
+            await ws.close(code=1013)
+            return
         url = config.workers[manifest["worker"]].replace("http", "ws", 1) + f"/models/{name}/stream"
         pii_opts: dict[str, Any] | None = None
         pii: dict[str, Any] = {"ws": None, "reader": None, "pending": deque(), "last_header": b"\0" * 8}
@@ -437,6 +572,7 @@ def create_app(config: Config | None = None, on_ready: Callable[[], None] | None
             except Exception:
                 pass
         finally:
+            await request_capacity.release()
             if pii["reader"] is not None:
                 pii["reader"].cancel()
             if pii["ws"] is not None:
