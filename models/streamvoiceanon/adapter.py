@@ -20,6 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SVA_ROOT = REPO_ROOT / "third_party" / "StreamVoiceAnon"
 REFERENCES_DIR = Path(__file__).parent / "references"
 HF_REPO = "Plachta/StreamVoiceAnon"
+# Pinned so pretrained_checkpoints/ stays valid on a read-only tree (Dockerfile links this snapshot).
+SVA_REVISION = "3684dff8e8706b306e6d1f0217a1f79968bbb966"
 CONFIG = "configs/config_firefly_arvcasr_8192_delay0_8.yaml"
 CHECKPOINT = "pretrained_checkpoints/dual_ar_delay_0_8.pth"
 
@@ -39,7 +41,7 @@ def link_checkpoints() -> None:
     """Point SVA's expected ``pretrained_checkpoints/`` at the Hugging Face cache."""
     from huggingface_hub import snapshot_download
 
-    snapshot = snapshot_download(HF_REPO)
+    snapshot = snapshot_download(HF_REPO, revision=SVA_REVISION)
     link = SVA_ROOT / "pretrained_checkpoints"
     if link.is_symlink() and Path(os.readlink(link)) != Path(snapshot):
         link.unlink()

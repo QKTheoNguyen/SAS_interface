@@ -6,7 +6,15 @@ gateway:
   max_concurrent_requests: 2
 
 workers:
+  quickconvert:
+    url: http://127.0.0.1:8101
+  streamvoiceanon:
+    url: http://127.0.0.1:8102
   tvtsyn:
     url: http://127.0.0.1:8105
-  vpc:
-    url: http://127.0.0.1:8104
+  # vpc:  # disabled: 7.7 GB GPU; the GPU is shared with vLLM
+  #   url: http://127.0.0.1:8104
+  metrics:
+    url: http://127.0.0.1:8103
+  pii:
+    url: http://127.0.0.1:8106

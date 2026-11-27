@@ -2,7 +2,7 @@
 
 ## Start and operate
 
-Create `.env` from `.env.example`, then set a unique `SAS_USER` and strong `SAS_PASSWORD` before exposing the service through nginx. The gateway challenges every HTTP route with Basic auth. After successful authentication, it sets an eight-hour signed, HttpOnly session cookie so browser WebSocket handshakes are authenticated too; the cookie is `Secure` when nginx forwards HTTPS.
+Create `.env` from `.env.example`, set a unique `SAS_USER` and strong `SAS_PASSWORD`, and run `chmod 600 .env`. Compose refuses to start if either is missing, and the image sets `SAS_REQUIRE_AUTH=1` so the gateway also refuses to start without them. The gateway challenges every HTTP route with Basic auth. After successful authentication, it sets an eight-hour signed, HttpOnly session cookie so browser WebSocket handshakes are authenticated too; the cookie is `Secure` when nginx forwards HTTPS.
 
 ```bash
 docker compose up -d --build
@@ -17,7 +17,7 @@ To update, fast-forward the `hackathon` branch, synchronize submodules, then run
 
 ## Workers and limits
 
-The Docker config enables `tvtsyn` and `vpc`. TVTSyn provides anonymization and voice conversion, including streaming. VPC provides ASR-BN, McAdams, SSL BM1, and NAC anonymization. Other workers are intentionally not started in this deployment. The gateway accepts at most two conversions/streams at once; additional requests receive a busy response. Input and stream duration limits remain 60 seconds and 300 seconds.
+The Docker config enables `quickconvert` (ASR-BN, kNN-VC, PSST1), `streamvoiceanon` (StreamVoiceAnon, streaming and non-streaming), and `tvtsyn`. `vpc` (ASR-BN VPC, McAdams, SSL BM1, NAC) is installed in the image but disabled in `config.docker.yaml` to save 7.7 GB of GPU memory. `metrics` (metrics panel) and `pii` (PII obfuscation section and live PII panel) are also enabled. `config.docker.yaml` is mounted read-only, so to enable or drop a worker, edit it and run `docker compose up -d` (no rebuild). The gateway accepts at most two conversions/streams at once; additional requests receive a busy response. Input and stream duration limits remain 60 seconds and 300 seconds.
 
 The gateway listens on `0.0.0.0:8000` only inside the container. Docker publishes it solely as `127.0.0.1:8080`; workers bind to container loopback. The process runs as UID/GID 1007 without privileges. The app filesystem is read-only except for `/tmp` and mounted logs/cache directories.
 
@@ -46,7 +46,9 @@ Do not change the Docker port mapping or publish port 8080 on a non-loopback int
 
 ## Data and logs
 
-Model files and reference audio are mounted read-only from `models/`; VPC checkpoints are mounted read-only from `third_party/Voice-Privacy-Challenge-2026/exp/`. Hugging Face, Torch Hub, uv, and Numba caches are stored under `.cache/` or `hub/`. Service logs are written under `logs/`.
+Model files and reference audio are mounted read-only from `models/`; VPC checkpoints are mounted read-only from `third_party/Voice-Privacy-Challenge-2026/exp/`. Hugging Face, Torch Hub, uv, Numba and torch.compile caches are stored under `.cache/` or `hub/`. StreamVoiceAnon's `pretrained_checkpoints/` is a symlink baked into the image to the pinned snapshot `.cache/huggingface/hub/models--Plachta--StreamVoiceAnon/snapshots/<SVA_REVISION>`; if you change the revision, update both `Dockerfile` and `models/streamvoiceanon/adapter.py`. Some libraries write to fixed paths, so these are mounted writable too: `wav2vec2_checkpoints/` (PSST1's SpeechBrain SER), `hub/` at `/workspace/hub` (ESPnet's s3prl weights), `.cache/xdg` as `~/.cache` (ESPnet model zoo), plus `.cache/nltk_data` and `.cache/moonshine_voice`. Service logs are written under `logs/`.
+
+`pids_limit` is 4096 because Docker counts threads: with all six workers the container runs ~590, and StreamVoiceAnon's compiler aborts (`pthread_create failed`) if the limit is hit, which restarts the whole container. GPU use with all six workers is about 27.6 GB (VPC 7.7, metrics 5.3, PII 4.8, quick-convert 4.8, StreamVoiceAnon 3.1, TVTSyn 1.8). Remove `vpc` from `config.docker.yaml` if the GPU is shared with other jobs.
 
 Uploads and generated conversions are processed in memory. Starlette may spool multipart uploads to the container's `/tmp` tmpfs while a request is active; request cleanup removes those temporary files. Generated audio is returned directly and is not retained by the app. The smoke test intentionally writes its sample outputs to `logs/smoke/`.
 
