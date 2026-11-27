@@ -15,29 +15,50 @@ services:
       - no-new-privileges:true
     cpus: 8
     mem_limit: 40g
-    pids_limit: 512
+    # Counts threads too: 6 workers + torch.compile/LLVM threads exceed 512 (StreamVoiceAnon aborts).
+    pids_limit: 4096
     shm_size: 2gb
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=1g
     environment:
       SAS_CONFIG: /workspace/config.docker.yaml
       SAS_MODELS_DIR: /workspace/models
-      SAS_USER: ${SAS_USER:-}
-      SAS_PASSWORD: ${SAS_PASSWORD:-}
+      SAS_USER: ${SAS_USER:?Set SAS_USER in .env}
+      SAS_PASSWORD: ${SAS_PASSWORD:?Set SAS_PASSWORD in .env}
+      SAS_REQUIRE_AUTH: "1"
       HF_HOME: /cache/huggingface
       TORCH_HOME: /cache/torch
       UV_CACHE_DIR: /cache/uv
       NUMBA_CACHE_DIR: /cache/numba
+      # torch.compile (StreamVoiceAnon) builds and loads .so files: needs a writable, exec-allowed dir.
+      TRITON_CACHE_DIR: /cache/compile/triton
+      TORCHINDUCTOR_CACHE_DIR: /cache/compile/inductor
+      PYTORCH_KERNEL_CACHE_PATH: /cache/compile/kernels
+      MPLCONFIGDIR: /tmp/matplotlib
+      MOONSHINE_VOICE_CACHE: /cache/moonshine_voice
+      NLTK_DATA: /cache/nltk_data
+      XDG_CACHE_HOME: /home/sas/.cache
       UV_NO_SYNC: "1"
       TMPDIR: /tmp
       PYTHONUNBUFFERED: "1"
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./models:/workspace/models:ro
+      # Mounted so worker changes need only a restart, not a rebuild.
+      - ./config.docker.yaml:/workspace/config.docker.yaml:ro
       - ./third_party/Voice-Privacy-Challenge-2026/exp:/workspace/third_party/Voice-Privacy-Challenge-2026/exp:ro
       - ./logs:/workspace/logs
       - ./.cache/huggingface:/cache/huggingface
       - ./hub:/cache/torch
+      # ESPnet's WavLM-ECAPA config downloads s3prl weights to the relative path `hub` (cwd = /workspace).
+      - ./hub:/workspace/hub
       - ./.cache/uv:/cache/uv
       - ./.cache/numba:/cache/numba
+      - ./.cache/compile:/cache/compile
+      - ./.cache/moonshine_voice:/cache/moonshine_voice
+      - ./.cache/nltk_data:/cache/nltk_data
+      # Writable ~/.cache (ESPnet model zoo falls back to ~/.cache/espnet_model_zoo).
+      - ./.cache/xdg:/home/sas/.cache
+      # PSST1's SpeechBrain SER caches wav2vec2-base here (path relative to the worker's cwd).
+      - ./wav2vec2_checkpoints:/workspace/wav2vec2_checkpoints
     stop_grace_period: 60s

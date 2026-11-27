@@ -168,6 +168,8 @@ def create_app(config: Config | None = None, on_ready: Callable[[], None] | None
 
     app = FastAPI(title="SAS_interface", lifespan=lifespan)
     username, password = os.environ.get("SAS_USER"), os.environ.get("SAS_PASSWORD")
+    if os.environ.get("SAS_REQUIRE_AUTH") == "1" and not (username and password):
+        raise RuntimeError("SAS_REQUIRE_AUTH=1: set SAS_USER and SAS_PASSWORD (refusing to start without auth)")
     if username or password:
         if not username or not password:
             raise RuntimeError("Set both SAS_USER and SAS_PASSWORD to enable Basic auth")
