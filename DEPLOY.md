@@ -39,6 +39,7 @@ location /sas_interface/ {
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 360s;
     proxy_buffering off;
+    client_max_body_size 50m;
 }
 ```
 
@@ -47,6 +48,8 @@ Do not change the Docker port mapping or publish port 8080 on a non-loopback int
 ## Data and logs
 
 Model files and reference audio are mounted read-only from `models/`; VPC checkpoints are mounted read-only from `third_party/Voice-Privacy-Challenge-2026/exp/`. Hugging Face, Torch Hub, uv, Numba and torch.compile caches are stored under `.cache/` or `hub/`. StreamVoiceAnon's `pretrained_checkpoints/` is a symlink baked into the image to the pinned snapshot `.cache/huggingface/hub/models--Plachta--StreamVoiceAnon/snapshots/<SVA_REVISION>`; if you change the revision, update both `Dockerfile` and `models/streamvoiceanon/adapter.py`. Some libraries write to fixed paths, so these are mounted writable too: `wav2vec2_checkpoints/` (PSST1's SpeechBrain SER), `hub/` at `/workspace/hub` (ESPnet's s3prl weights), `.cache/xdg` as `~/.cache` (ESPnet model zoo), plus `.cache/nltk_data` and `.cache/moonshine_voice`. Service logs are written under `logs/`.
+
+The container may use 16 of the host's 24 CPUs. Live PII is CPU-bound: with 8 CPUs, detection fell behind real time and starved the VC worker, so streaming delay grew by about 0.3 s per second of audio. With 16 CPUs it stays under 60 ms round trip.
 
 `pids_limit` is 4096 because Docker counts threads: with all six workers the container runs ~590, and StreamVoiceAnon's compiler aborts (`pthread_create failed`) if the limit is hit, which restarts the whole container. GPU use with all six workers is about 27.6 GB (VPC 7.7, metrics 5.3, PII 4.8, quick-convert 4.8, StreamVoiceAnon 3.1, TVTSyn 1.8). Remove `vpc` from `config.docker.yaml` if the GPU is shared with other jobs.
 
