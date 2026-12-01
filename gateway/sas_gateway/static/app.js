@@ -2,6 +2,10 @@ import { fileToWav, formatSeconds, startRecording } from "./audio.js";
 import { LiveStream } from "./stream.js";
 
 const $ = (id) => document.getElementById(id);
+// Kept by reference: this block moves between the target card and the settings' voice picker,
+// and is briefly detached from the page while the settings re-render.
+const targetsBlock = $("targets-block");
+const targetsBox = $("targets");
 
 const TASK_LABELS = { anonymization: "anonymization", voice_conversion: "voice conversion" };
 
@@ -14,6 +18,7 @@ const state = {
   shownStatus: null, // status of the selected model when its settings were last rendered
   source: null, // {blob, duration, name}
   targets: [], // [{input, value}]
+  voiceSource: "speaker", // "speaker" | "own": voice picker of models with an optional own reference voice
   params: {},
   choicesCache: {},
   streamSource: "mic", // "mic" | "file"
@@ -21,6 +26,11 @@ const state = {
   stream: null, // active LiveStream
   lastResult: null, // {original, output, task} of the result shown, for metrics
   metricsPoll: null,
+  piiPoll: null,
+  piiUrl: null, // object URL of the obfuscated output
+  piiLiveUrl: null, // object URL of the live-masked stream recording
+  piiOptions: null, // last /api/pii/options answer
+  piiLive: { lines: new Map(), segments: [] }, // live transcript of the current / last stream (line -> words)
   statsTimer: null,
 };
 
@@ -278,6 +288,120 @@ async function choicesFor(model, param) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Speaker map: pseudo-speakers placed by pitch (x) and brightness (y), from the
+// model's speakers.json (scripts/build_reference_pool.py). One gender at a time,
+// because coordinates are z-scored within each gender.
+// ---------------------------------------------------------------------------
+
+const PREVIEW_SECONDS = 3;
+const preview = { audio: new Audio(), timer: null };
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function playPreview(url) {
+  clearTimeout(preview.timer);
+  preview.audio.src = url;
+  preview.audio.play().catch(() => {});
+  preview.timer = setTimeout(() => preview.audio.pause(), PREVIEW_SECONDS * 1000);
+}
+
+function svgEl(tag, attrs = {}) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+}
+
+async function createSpeakerMap(model, param, value, update) {
+  const key = `${model.name}/speakers`;
+  state.choicesCache[key] ??= fetchJson(`/api/models/${model.name}/speakers`);
+  let meta;
+  try {
+    meta = await state.choicesCache[key];
+  } catch (err) {
+    delete state.choicesCache[key];
+    const p = Object.assign(document.createElement("p"), { className: "warning", textContent: err.message });
+    return p;
+  }
+
+  const speakers = meta.speakers;
+  const root = document.createElement("div");
+  root.className = "speaker-map";
+  let selected = value;
+  let gender = speakers.find((s) => s.id === selected)?.gender || "F";
+
+  // Shared scale for both genders so the plot does not jump when toggling.
+  const W = 400, H = 280, PAD = 22;
+  const xs = speakers.map((s) => s.x), ys = speakers.map((s) => s.y);
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const px = (x) => PAD + ((x - x0) / (x1 - x0 || 1)) * (W - 2 * PAD);
+  const py = (y) => H - PAD - ((y - y0) / (y1 - y0 || 1)) * (H - 2 * PAD);
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "row";
+  const toggle = document.createElement("div");
+  toggle.className = "segmented";
+  const radioName = `speaker-gender-${param.name}`;
+  for (const [id, text] of [["F", "Female"], ["M", "Male"]]) {
+    const input = Object.assign(document.createElement("input"), { type: "radio", name: radioName, value: id, checked: gender === id });
+    input.addEventListener("change", () => ((gender = id), draw()));
+    const lab = document.createElement("label");
+    lab.append(input, text);
+    toggle.append(lab);
+  }
+  const random = Object.assign(document.createElement("button"), { type: "button", className: "secondary", textContent: "Random" });
+  random.addEventListener("click", () => select("random"));
+  toolbar.append(toggle, random);
+
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "group", "aria-label": "Pseudo-speaker map" });
+  const status = document.createElement("div");
+  status.className = "speaker-status";
+
+  function select(id, play = false) {
+    selected = id;
+    update(id);
+    if (play) playPreview(`/api/models/${model.name}/speakers/${encodeURIComponent(id)}.flac`);
+    draw();
+  }
+
+  function draw() {
+    const axes = [
+      svgEl("line", { x1: px(0), x2: px(0), y1: PAD / 2, y2: H - PAD / 2, class: "axis" }),
+      svgEl("line", { x1: PAD / 2, x2: W - PAD / 2, y1: py(0), y2: py(0), class: "axis" }),
+    ];
+    const labels = [
+      [4, H - 6, "start", "← lower pitch"],
+      [W - 4, H - 6, "end", "higher pitch →"],
+      [4, 12, "start", "↑ brighter"],
+      [4, H - 20, "start", "↓ darker"],
+    ].map(([x, y, anchor, text]) => Object.assign(svgEl("text", { x, y, "text-anchor": anchor, class: "axis-label" }), { textContent: text }));
+    const dots = speakers.filter((s) => s.gender === gender).map((s) => {
+      const dot = svgEl("circle", {
+        cx: px(s.x), cy: py(s.y), r: s.id === selected ? 8 : 5.5, tabindex: 0, role: "button",
+        class: s.id === selected ? "dot selected" : "dot", "aria-label": `${s.id}, ${s.f0_hz} Hz`,
+        // Position on the map, 0..1 (pitch left→right, brightness bottom→top), for skins that colour the dots.
+        style: `--pitch:${((s.x - x0) / (x1 - x0 || 1)).toFixed(3)};--bright:${((s.y - y0) / (y1 - y0 || 1)).toFixed(3)}`,
+      });
+      dot.append(Object.assign(svgEl("title"), { textContent: `${s.id} · ${s.f0_hz} Hz` }));
+      dot.addEventListener("click", () => select(s.id, true));
+      dot.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") (e.preventDefault(), select(s.id, true));
+      });
+      return dot;
+    });
+    svg.replaceChildren(...axes, ...labels, ...dots);
+
+    random.classList.toggle("active", selected === "random");
+    const s = speakers.find((sp) => sp.id === selected);
+    status.textContent = s
+      ? `Selected: ${s.id} · median F0 ${s.f0_hz} Hz${s.gender !== gender ? ` (${s.gender === "F" ? "female" : "male"} map)` : ""}`
+      : "Selected: random voice, a new one for each run.";
+  }
+
+  draw();
+  root.append(toolbar, svg, status);
+  return root;
+}
+
 async function renderParam(model, param) {
   const wrap = document.createElement("div");
   wrap.className = "param";
@@ -300,6 +424,15 @@ async function renderParam(model, param) {
     for (const c of await choicesFor(model, param)) select.add(new Option(c, c, false, String(c) === String(value)));
     select.addEventListener("change", () => update(select.value));
     wrap.append(select);
+  } else if (param.type === "speaker_map") {
+    label.removeAttribute("for");
+    const map = await createSpeakerMap(model, param, value, update);
+    if (ownVoiceInSettings(model)) {
+      label.textContent = "Reference voice";
+      wrap.append(voiceSourcePicker(model, map, param.help));
+      return wrap;
+    }
+    wrap.append(map);
   } else if (param.type === "float" || param.type === "int") {
     const box = document.createElement("div");
     box.className = "range";
@@ -324,6 +457,53 @@ async function renderParam(model, param) {
     wrap.append(help);
   }
   return wrap;
+}
+
+/** An optional own reference voice next to a pseudo-speaker map: both are offered in Settings
+ *  as "Select speaker" / "Use own reference" instead of a separate target-voice card. */
+function ownVoiceInSettings(model) {
+  const spec = model?.tasks[state.task];
+  return (
+    spec?.target_voice === "optional" &&
+    (spec.params || []).some((p) => p.type === "speaker_map" && (!p.modes || p.modes.includes(state.mode)))
+  );
+}
+
+function voiceSourcePicker(model, map, mapHelp) {
+  const helpDiv = (text) => Object.assign(document.createElement("div"), { className: "help", textContent: text || "" });
+  const root = document.createElement("div");
+  root.className = "voice-source";
+  const toggle = document.createElement("div");
+  toggle.className = "segmented";
+  const speakerPane = document.createElement("div");
+  speakerPane.append(map, helpDiv(mapHelp));
+  const ownPane = document.createElement("div");
+  ownPane.append(helpDiv(model.tasks[state.task].target_voice_help), targetsBlock);
+  const show = () => {
+    speakerPane.hidden = state.voiceSource !== "speaker";
+    ownPane.hidden = state.voiceSource !== "own";
+    // Show an empty clip right away (record or upload).
+    if (state.voiceSource === "own" && !state.targets.length) addTarget();
+    updateRunButton();
+  };
+  for (const [value, text] of [["speaker", "Select speaker"], ["own", "Use own reference"]]) {
+    const input = Object.assign(document.createElement("input"), {
+      type: "radio", name: "voice-source", value, checked: state.voiceSource === value,
+    });
+    input.addEventListener("change", () => ((state.voiceSource = value), show()));
+    const lab = document.createElement("label");
+    lab.append(input, text);
+    toggle.append(lab);
+  }
+  root.append(toggle, speakerPane, ownPane);
+  show();
+  return root;
+}
+
+/** Target clips sent with a run: none while "Select speaker" is picked, so they cannot override it. */
+function activeTargets() {
+  if (ownVoiceInSettings(selectedModel()) && state.voiceSource !== "own") return [];
+  return state.targets.filter((t) => t.input.value).map((t) => t.input.value.blob);
 }
 
 function selectedPreset() {
@@ -370,16 +550,21 @@ async function renderSettings({ keepParams = false, preset, apply } = {}) {
   if (presets.length) basic.unshift(renderPresetSelect(presets, presetName));
   $("params").replaceChildren(...basic);
   $("advanced-params").replaceChildren(...advanced);
+  const live = livePanelVisible();
+  $("live-pii-panel").hidden = !live;
   $("advanced").hidden = !advanced.length;
-  $("params-card").hidden = !params.length;
+  $("params-card").hidden = !params.length && !live;
+  if (live) refreshPiiOptions();
 
   const targetVoice = spec.target_voice || "none";
-  $("target-card").hidden = targetVoice === "none";
+  const inSettings = ownVoiceInSettings(m);
+  if (!inSettings) $("target-card").append(targetsBlock); // back home after a model with the voice picker
+  $("target-card").hidden = targetVoice === "none" || inSettings;
   $("target-required").textContent = targetVoice === "required" ? "(required)" : "(optional)";
   $("target-title").textContent = spec.target_voice_label || "Target voice";
   $("target-help").textContent = spec.target_voice_help || "";
   // Show an empty clip right away (record or upload), also when the voice is optional.
-  if (targetVoice !== "none" && !state.targets.length) addTarget();
+  if (targetVoice !== "none" && !inSettings && !state.targets.length) addTarget();
   renumberSteps();
 }
 
@@ -396,7 +581,7 @@ function renumberSteps() {
 // ---------------------------------------------------------------------------
 
 function renderTargets() {
-  const box = $("targets");
+  const box = targetsBox;
   box.replaceChildren(...state.targets.map((t) => t.input.root));
   const spec = selectedModel()?.tasks[state.task];
   const minTotal = spec?.min_total_target_seconds;
@@ -439,6 +624,7 @@ function updateRunButton() {
   $("run").textContent = state.stream ? "■ Stop streaming" : streaming ? "● Start streaming" : "Run";
   $("run").classList.toggle("recording", !!state.stream);
   updateMetricsButton();
+  updatePiiButton();
   if (state.stream) {
     $("run").disabled = state.stream.stopping;
     return;
@@ -448,11 +634,14 @@ function updateRunButton() {
   if (!streaming && !state.source) blockers.push("add source speech");
   if (streaming && state.streamSource === "file" && !state.streamFile) blockers.push("choose a file");
   if (needsTarget && !hasTarget) blockers.push("add a target voice clip");
+  if (ownVoiceInSettings(m) && state.voiceSource === "own" && !hasTarget) {
+    blockers.push("add a reference clip, or choose Select speaker");
+  }
   $("run").disabled = blockers.length > 0;
   $("run").title = blockers.join(", ");
 }
 
-function showResult({ original, output, model, meta }) {
+function showResult({ original, output, model, meta, offsetS = 0 }) {
   const url = URL.createObjectURL(output);
   $("original-audio").src = URL.createObjectURL(original);
   $("result-audio").src = url;
@@ -460,13 +649,16 @@ function showResult({ original, output, model, meta }) {
   $("download").download = `${model.name}_${state.task}_${state.mode}_${new Date().toISOString().replace(/[:.]/g, "-")}.wav`;
   $("result-meta").textContent = meta;
   $("result-card").hidden = false;
-  state.lastResult = { original, output, task: state.task };
+  // offsetS: how much later the output is than the source (stream recordings: the model delay).
+  state.lastResult = { original, output, task: state.task, mode: state.mode, offsetS };
   $("metrics-results").replaceChildren();
+  $("rolling-plot").hidden = true;
   $("f0-plot").hidden = true;
   $("spectrogram-plot").hidden = true;
   $("metrics-status").textContent = "";
   $("metrics-panel").hidden = !(state.config.metrics && state.task === "anonymization");
   updateMetricsButton();
+  resetPii();
   renumberSteps();
   $("result-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
@@ -509,21 +701,79 @@ async function refreshMetricOptions() {
   updateMetricsButton();
 }
 
-function updateMetricsButton() {
-  const chosen =
-    $("metric-speaker").value || $("metric-ser").value || $("metric-f0").value || $("metric-mos").value || $("metric-spectrogram").checked;
-  // Metrics need a finished result: a live stream must be stopped first.
-  $("compute-metrics").disabled = !state.lastResult || !!state.stream || !chosen;
-  $("compute-metrics").title = state.stream ? "Stop the stream first" : chosen ? "" : "Pick at least one model or the spectrograms";
+// Speaker similarity over time: window/hop limits mirrored from workers/common/sas_worker/metrics.py.
+const ROLLING_SAMPLE_RATE = 16000;
+const ROLLING_MAX_WINDOW_S = { CosyVoiceCAMPPlusSpeakerEncoder: 10 };
+
+/** {on, window, hop, error}: `on` only when the box is ticked and a speaker encoder is picked. */
+function rollingSettings() {
+  const encoder = $("metric-speaker").value;
+  const on = !!encoder && $("metric-rolling").checked;
+  const preset = $("rolling-preset").value;
+  const [win, hop] = preset === "custom" ? [Number($("rolling-window").value), Number($("rolling-hop").value)] : preset.split("/").map(Number);
+  let error = "";
+  const wholeSamples = (s) => Math.abs(s * ROLLING_SAMPLE_RATE - Math.round(s * ROLLING_SAMPLE_RATE)) < 1e-6;
+  if (!(win > 0) || !(hop > 0)) error = "Window and hop must be greater than 0 s.";
+  else if (hop > win) error = "Hop must not be longer than the window.";
+  else if (!wholeSamples(win) || !wholeSamples(hop)) error = `Window and hop must be whole samples at ${ROLLING_SAMPLE_RATE / 1000} kHz.`;
+  else if (win > (ROLLING_MAX_WINDOW_S[encoder] ?? Infinity)) error = `This encoder supports windows up to ${ROLLING_MAX_WINDOW_S[encoder]} s.`;
+  return { on, window: win, hop, error };
 }
 
+function updateRollingControls() {
+  const hasEncoder = !!$("metric-speaker").value;
+  $("metric-rolling").disabled = !hasEncoder;
+  $("rolling-custom").hidden = $("rolling-preset").value !== "custom";
+  $("rolling-preset").disabled = !hasEncoder || !$("metric-rolling").checked;
+  const { on, error } = rollingSettings();
+  const help = $("rolling-help");
+  help.className = on && error ? "help warning" : "help";
+  help.textContent = !hasEncoder
+    ? "Pick a speaker encoder to plot speaker similarity over time."
+    : on && error
+      ? error
+      : "Uses the speaker encoder above, on successive windows of source and output.";
+}
+
+function updateMetricsButton() {
+  updateRollingControls();
+  const rolling = rollingSettings();
+  const chosen =
+    $("metric-speaker").value || $("metric-ser").value || $("metric-f0").value || $("metric-mos").value || $("metric-spectrogram").checked;
+  const invalid = rolling.on && rolling.error;
+  // Metrics need a finished result: a live stream must be stopped first.
+  $("compute-metrics").disabled = !state.lastResult || !!state.stream || !chosen || !!invalid;
+  $("compute-metrics").title = state.stream
+    ? "Stop the stream first"
+    : !chosen
+      ? "Pick at least one model or the spectrograms"
+      : invalid
+        ? rolling.error
+        : "";
+}
+
+/** Plot title with a small italic line under it (units, model, settings), styled like the metric tiles. */
+function plotCaption(name, kind) {
+  const caption = Object.assign(document.createElement("figcaption"), { className: "plot-caption" });
+  caption.append(
+    Object.assign(document.createElement("span"), { className: "metric-name", textContent: name }),
+    Object.assign(document.createElement("span"), { className: "metric-kind", textContent: kind }),
+  );
+  return caption;
+}
+
+/** Metric title above its box; a trailing "(…)" in `label` becomes a small italic line under the title. */
 function metricTile(label, value, sub, headline) {
-  const div = document.createElement("div");
-  if (headline) div.append(Object.assign(document.createElement("div"), { className: "headline", textContent: headline }));
-  const dt = Object.assign(document.createElement("dt"), { textContent: label });
-  const dd = Object.assign(document.createElement("dd"), { textContent: value });
-  const small = Object.assign(document.createElement("div"), { className: "sub", textContent: sub });
-  div.append(dt, dd, small);
+  const el = (tag, className, textContent) => Object.assign(document.createElement(tag), { className, textContent });
+  const [, name, kind] = label.match(/^(.*?)\s*(?:\((.*)\))?$/);
+  const div = el("div", "metric");
+  const dt = el("dt", "", "");
+  dt.append(el("span", "metric-name", name));
+  if (kind) dt.append(el("span", "metric-kind", kind));
+  const box = el("dd", "metric-box", "");
+  if (headline) box.append(el("div", "headline", headline));
+  box.append(el("div", "metric-value", value), el("div", "sub", sub));
+  div.append(dt, box);
   div.title = sub;
   return div;
 }
@@ -538,6 +788,13 @@ async function computeMetrics() {
   form.append("f0_tracker", $("metric-f0").value);
   form.append("mos_model", $("metric-mos").value);
   form.append("spectrogram", $("metric-spectrogram").checked);
+  const rolling = rollingSettings();
+  form.append("rolling", rolling.on);
+  if (rolling.on) {
+    form.append("rolling_window_s", rolling.window);
+    form.append("rolling_hop_s", rolling.hop);
+    form.append("offset_s", state.lastResult.offsetS || 0);
+  }
   status.className = "status";
   status.textContent = "Computing…";
   $("compute-metrics").disabled = true;
@@ -564,6 +821,8 @@ async function computeMetrics() {
       tiles.push(tile);
     }
     $("metrics-results").replaceChildren(...tiles);
+    $("rolling-plot").hidden = !r.speaker_similarity_over_time;
+    if (r.speaker_similarity_over_time) renderRollingPlot($("rolling-plot"), r.speaker_similarity_over_time, r.speaker_similarity);
     $("f0-plot").hidden = !r.f0;
     if (r.f0) renderF0Plot($("f0-plot"), r.f0);
     $("spectrogram-plot").hidden = !r.spectrogram;
@@ -574,6 +833,258 @@ async function computeMetrics() {
     status.textContent = err.message;
   } finally {
     updateMetricsButton();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Post processing: PII obfuscation (anonymization, non-streaming only)
+// ---------------------------------------------------------------------------
+
+/** Show / hide section 8 and clear its results. In streaming mode it is shown before Start
+ *  (live controls); in non-streaming mode once there is a result. */
+/** Show / hide section 8 (once there is a result) and clear its results. */
+function resetPii() {
+  const show = !!state.config.pii && state.task === "anonymization" && !!state.lastResult;
+  $("pii-card").hidden = !show;
+  $("pii-result").hidden = true;
+  $("pii-live-result").hidden = true;
+  $("pii-status").textContent = "";
+  for (const key of ["piiUrl", "piiLiveUrl"]) {
+    if (state[key]) URL.revokeObjectURL(state[key]);
+    state[key] = null;
+  }
+  if (show) refreshPiiOptions();
+  else updatePiiButton();
+}
+
+/** Live PII panel (Settings > Advanced): streaming anonymization with a metrics worker. */
+function livePanelVisible() {
+  return !!state.config.pii && state.task === "anonymization" && state.mode === "streaming";
+}
+
+/** Fill a model dropdown. With `streaming`, models without open_stream() are listed but disabled. */
+function fillPiiSelect(select, models, { streaming = false } = {}) {
+  const previous = select.value;
+  const usable = (m) => m.status === "ready" && (!streaming || m.streaming);
+  const options = models.map((m) => {
+    const suffix =
+      m.status === "unavailable" ? " (unavailable)" : m.status !== "ready" ? " (loading…)" : !usable(m) ? " (no streaming mode)" : "";
+    const option = new Option(m.label + suffix, m.id);
+    option.disabled = !usable(m);
+    if (m.error) option.title = m.error;
+    return option;
+  });
+  if (!options.length) options.push(Object.assign(new Option("None available", ""), { disabled: true }));
+  select.replaceChildren(...options);
+  const ok = models.filter(usable);
+  select.value = (ok.find((m) => m.id === previous) || ok.find((m) => m.default) || ok[0])?.id ?? "";
+}
+
+async function refreshPiiOptions() {
+  const status = $("pii-status");
+  try {
+    const options = await fetchJson("/api/pii/options");
+    state.piiOptions = options;
+    fillPiiSelect($("pii-asr"), options.asr_models);
+    fillPiiSelect($("pii-detector"), options.pii_models);
+    fillPiiSelect($("live-pii-asr"), options.asr_models, { streaming: true });
+    fillPiiSelect($("live-pii-detector"), options.pii_models, { streaming: true });
+    status.className = "status";
+    status.textContent = options.asr_models.length && options.pii_models.length ? "" : "No ASR/PII models available.";
+    const pending = [...options.asr_models, ...options.pii_models].some((m) => ["pending", "loading"].includes(m.status));
+    clearTimeout(state.piiPoll);
+    if (pending && !($("pii-card").hidden && $("live-pii-panel").hidden)) state.piiPoll = setTimeout(refreshPiiOptions, 3000);
+  } catch (err) {
+    for (const id of ["pii-asr", "pii-detector", "live-pii-asr", "live-pii-detector"]) fillPiiSelect($(id), []);
+    state.piiOptions = null;
+    status.className = "status error";
+    status.textContent = err.message;
+  }
+  updatePiiButton();
+}
+
+/** The selected ASR and PII models both implement open_stream(). */
+function piiLiveSupported() {
+  const o = state.piiOptions;
+  const asr = o?.asr_models.find((m) => m.id === $("live-pii-asr").value);
+  const pii = o?.pii_models.find((m) => m.id === $("live-pii-detector").value);
+  return !!(asr?.streaming && pii?.streaming);
+}
+
+function updatePiiButton() {
+  const live = !!state.stream; // settings are locked while streaming
+  const models = $("pii-asr").value && $("pii-detector").value;
+  const ok = state.lastResult && models && !live;
+  $("run-pii").disabled = !ok;
+  $("run-pii").title = live ? "Stop the stream first" : ok ? "" : "Needs a result and a ready ASR model and PII detector";
+  for (const id of ["pii-asr", "pii-detector", "pii-mask", "pii-padding", "pii-padding-range"]) $(id).disabled = live;
+
+  // Live panel (Settings > Advanced)
+  const supported = piiLiveSupported();
+  if (!supported) setLivePii(false);
+  const on = livePiiOn();
+  $("live-pii-enable").disabled = live || !supported;
+  for (const id of ["live-pii-asr", "live-pii-detector", "live-pii-mask", "live-pii-padding", "live-pii-padding-range", "live-pii-holdback-auto"]) {
+    $(id).disabled = live;
+  }
+  const manual = !live && !$("live-pii-holdback-auto").checked;
+  $("live-pii-holdback").disabled = $("live-pii-holdback-range").disabled = !manual;
+  $("live-pii-help").textContent = !state.piiOptions
+    ? "No ASR/PII models available."
+    : supported
+      ? "The output is held back long enough for the detector to decide, then masked before you hear it."
+      : "Needs an ASR model and a PII detector that both have a streaming mode.";
+  $("live-pii-state").textContent = on ? "· on" : "· off";
+}
+
+/** Live obfuscation toggle button: its state is aria-pressed. */
+function livePiiOn() {
+  return $("live-pii-enable").getAttribute("aria-pressed") === "true";
+}
+
+function setLivePii(on) {
+  const button = $("live-pii-enable");
+  button.setAttribute("aria-pressed", String(on));
+  button.classList.toggle("active", on);
+  button.textContent = `Live obfuscation: ${on ? "on" : "off"}`;
+}
+
+/** Live PII options for LiveStream, or null when live obfuscation is off. */
+function livePiiOptions() {
+  if (!livePanelVisible() || !livePiiOn() || !piiLiveSupported()) return null;
+  return {
+    asr_model: $("live-pii-asr").value,
+    pii_model: $("live-pii-detector").value,
+    mask: $("live-pii-mask").value,
+    padding_ms: +$("live-pii-padding").value,
+    holdback_ms: $("live-pii-holdback-auto").checked ? null : +$("live-pii-holdback").value,
+  };
+}
+
+/** Words of the live transcript in order. A revised line (same `line` id) replaced its earlier words. */
+function liveWords() {
+  return [...state.piiLive.lines.values()].flat();
+}
+
+function onLivePii(event) {
+  const live = state.piiLive;
+  if (event.type === "pii_words") {
+    const batch = new Map();
+    for (const w of event.words) {
+      const key = w.line ?? `batch-${live.lines.size}`; // untagged words are final: their own group
+      if (!batch.has(key)) batch.set(key, []);
+      if (w.word) batch.get(key).push(w);
+    }
+    for (const [key, words] of batch) live.lines.set(key, words);
+  }
+  else if (event.type === "pii_segments") live.segments.push(...event.segments);
+  else if (event.type === "pii_error") {
+    $("pii-live-warning").hidden = false;
+    $("pii-live-warning").textContent = `⚠ ${event.detail}`;
+  }
+  $("pii-card").hidden = false;
+  $("pii-live-result").hidden = false;
+  renumberSteps();
+  renderTranscript($("pii-live-transcript"), liveWords(), live.segments);
+}
+
+/** After a stream with live PII: the masked recording, leak report and final transcript. */
+function showLivePii(result, model) {
+  if (!result.masked) return;
+  const box = $("pii-live-result");
+  box.hidden = false;
+  if (state.piiLiveUrl) URL.revokeObjectURL(state.piiLiveUrl);
+  state.piiLiveUrl = URL.createObjectURL(result.masked);
+  $("pii-live-audio").src = state.piiLiveUrl;
+  $("pii-live-download").href = state.piiLiveUrl;
+  $("pii-live-download").download = ($("download").download || `${model.name}.wav`).replace(/\.wav$/, `_pii-live-${$("live-pii-mask").value}.wav`);
+  $("pii-live-player").hidden = false;
+  $("pii-live-row").hidden = false;
+  const sum = result.pii?.summary;
+  const n = state.piiLive.segments.length;
+  $("pii-live-meta").textContent = sum
+    ? `${n} PII segment${n === 1 ? "" : "s"} · holdback ${Math.round(sum.holdback_ms)} ms · ` +
+      (sum.leaked_segments ? `Leaked: ${Math.round(sum.leaked_ms)} ms in ${sum.leaked_segments} segment${sum.leaked_segments === 1 ? "" : "s"}` : "no leak")
+    : "";
+  const warning = $("pii-live-warning");
+  if (result.pii?.error) {
+    warning.hidden = false;
+    warning.textContent = `⚠ ${result.pii.error}`;
+  } else if (sum?.leaked_segments) {
+    warning.hidden = false;
+    warning.textContent = "Some PII was detected after it had already been played: increase the holdback.";
+  }
+  renderTranscript($("pii-live-transcript"), liveWords(), state.piiLive.segments);
+}
+
+/** Transcript with the words inside a PII segment wrapped in <mark>, one mark per segment. */
+function renderTranscript(box, words, segments) {
+  const segmentOf = (w) => {
+    const mid = (w.start_s + w.end_s) / 2;
+    return segments.findIndex((s) => mid >= s.start_s && mid <= s.end_s);
+  };
+  const nodes = [];
+  let mark = null;
+  let markSeg = -1;
+  for (const w of words) {
+    const seg = segmentOf(w);
+    if (seg >= 0 && seg === markSeg) {
+      mark.insertBefore(document.createTextNode(` ${w.word}`), mark.lastChild);
+      continue;
+    }
+    if (nodes.length) nodes.push(document.createTextNode(" "));
+    if (seg >= 0) {
+      const s = segments[seg];
+      mark = document.createElement("mark");
+      mark.title = `${s.label} · ${formatSeconds(s.start_s)}–${formatSeconds(s.end_s)} · confidence ${s.confidence.toFixed(2)}`;
+      mark.append(w.word, Object.assign(document.createElement("span"), { className: "pii-label", textContent: s.label }));
+      nodes.push(mark);
+    } else {
+      nodes.push(document.createTextNode(w.word));
+    }
+    markSeg = seg;
+  }
+  box.replaceChildren(...nodes);
+}
+
+async function runPii() {
+  const status = $("pii-status");
+  const form = new FormData();
+  form.append("source", state.lastResult.original, "source.wav");
+  form.append("output", state.lastResult.output, "output.wav");
+  form.append("asr_model", $("pii-asr").value);
+  form.append("pii_model", $("pii-detector").value);
+  form.append("mask", $("pii-mask").value);
+  form.append("padding_ms", $("pii-padding").value);
+  form.append("offset_s", state.lastResult.offsetS || 0);
+  status.className = "status";
+  status.textContent = "Detecting…";
+  $("run-pii").disabled = true;
+  try {
+    const res = await fetch("/api/pii/obfuscate", { method: "POST", body: form });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `${res.status} ${res.statusText}`);
+    const r = await res.json();
+    const bytes = Uint8Array.from(atob(r.audio_b64), (c) => c.charCodeAt(0));
+    if (state.piiUrl) URL.revokeObjectURL(state.piiUrl);
+    state.piiUrl = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
+    $("pii-audio").src = state.piiUrl;
+    $("pii-download").href = state.piiUrl;
+    $("pii-download").download = ($("download").download || "output.wav").replace(/\.wav$/, `_pii-${$("pii-mask").value}.wav`);
+    const n = r.segments.length;
+    $("pii-meta").textContent = `${n} PII segment${n === 1 ? "" : "s"} masked`;
+    const drift = r.output_seconds - r.source_seconds;
+    $("pii-warning").hidden = Math.abs(drift) < 0.05;
+    $("pii-warning").textContent =
+      `Output is ${formatSeconds(Math.abs(drift))} ${drift > 0 ? "longer" : "shorter"} than the source: ` +
+      "masks may be slightly off, increase the padding if PII is still audible.";
+    renderTranscript($("pii-transcript"), r.words, r.segments);
+    $("pii-result").hidden = false;
+    status.textContent = `Done in ${formatSeconds(r.seconds)}.`;
+  } catch (err) {
+    status.className = "status error";
+    status.textContent = err.message;
+  } finally {
+    updatePiiButton();
   }
 }
 
@@ -597,6 +1108,139 @@ function nearestFrame(times, t) {
     else hi = mid;
   }
   return Math.abs(times[hi] - t) < Math.abs(times[lo] - t) ? hi : lo;
+}
+
+/**
+ * Speaker similarity over time (quick-convert RollingSpeakerSimilarity, one point per window).
+ * `rolling`: the `speaker_similarity_over_time` response of /api/metrics/compute.
+ * `overall`: the full-recording `speaker_similarity`, drawn as a dashed reference, never derived
+ * from the windows. Windows without a score (unavailable / error) break the line and are drawn as
+ * hollow markers in a separate "n/a" band below the axis, so they never read as a value.
+ */
+function renderRollingPlot(figure, rolling, overall) {
+  const NS = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs, text) => {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const div = (className, textContent = "") => Object.assign(document.createElement("div"), { className, textContent });
+  const ms = (v) => `${Math.round(v)} ms`;
+  // Results may come back in any order; plot by window index.
+  const windows = [...rolling.windows].sort((a, b) => a.window_index - b.window_index);
+  const { ok, unavailable, error } = rolling.counts;
+
+  const delay = rolling.offset_s ? ` · output delay ${ms(rolling.offset_s * 1000)} compensated` : "";
+  const caption = plotCaption(
+    "Speaker similarity over time",
+    `${rolling.model} · window ${rolling.window_s} s / hop ${rolling.hop_s} s${delay}`,
+  );
+  const meta = div(
+    "rolling-meta muted",
+    `${ok} scored, ${unavailable} unavailable, ${error} failed` +
+      (rolling.mean_compute_ms !== null ? ` · ${ms(rolling.mean_compute_ms)} per window` : ""),
+  );
+  const explain = div(
+    "help muted",
+    "Cosine similarity between the speaker embeddings of the same time window in the source and the output " +
+      "(−1 to 1; lower = the voice changed more). It is not an EER, a linkability score or a privacy percentage. " +
+      "Silence, short windows and misalignment make single windows less reliable. The overall score is computed " +
+      "on the full recordings, not averaged from these windows.",
+  );
+  const parts = [caption, meta];
+  if (rolling.note) parts.push(div("notice", rolling.note));
+  if (windows.length === 0) {
+    figure.replaceChildren(...parts, explain);
+    return;
+  }
+
+  const W = 640, H = 250, L = 44, R = 10, T = 10, B = 28, NA = 20;
+  const plotBottom = H - B - NA; // y = -1
+  const naY = H - B - NA / 2; // band for windows without a score
+  const tMax = Math.max(rolling.source_seconds, windows.at(-1).window_end_seconds, 0.01);
+  const x = (t) => L + (t / tMax) * (W - L - R);
+  const y = (v) => T + ((1 - v) / 2) * (plotBottom - T);
+
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Speaker similarity over time (${rolling.model})` });
+  for (const v of [-1, -0.5, 0, 0.5, 1]) {
+    svg.append(el("line", { class: v === 0 ? "zero" : "grid", x1: L, x2: W - R, y1: y(v), y2: y(v) }));
+    svg.append(el("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }, String(v)));
+  }
+  for (const v of niceTicks(0, tMax, 6)) {
+    svg.append(el("text", { x: x(v), y: H - B + 16, "text-anchor": "middle" }, `${v}`));
+  }
+  svg.append(el("text", { x: W - R, y: H - 4, "text-anchor": "end" }, "time (s), point at window end"));
+  svg.append(el("line", { class: "axis", x1: L, x2: W - R, y1: H - B, y2: H - B }));
+  if (ok < windows.length) svg.append(el("text", { x: L - 6, y: naY + 4, "text-anchor": "end" }, "n/a"));
+
+  const shade = el("rect", { class: "shade", y: T, height: H - B - T, visibility: "hidden" });
+  svg.append(shade);
+
+  if (overall) {
+    svg.append(el("line", { class: "overall", x1: L, x2: W - R, y1: y(overall.value), y2: y(overall.value) }));
+    const above = overall.value < 0.85;
+    svg.append(
+      el("text", { class: "overall-label", x: W - R - 2, y: y(overall.value) + (above ? -5 : 13), "text-anchor": "end" },
+        `overall (full recording) ${overall.value.toFixed(3)}`),
+    );
+  }
+
+  let d = "";
+  let pen = false;
+  for (const w of windows) {
+    if (w.status !== "ok") {
+      pen = false;
+      continue;
+    }
+    d += `${pen ? "L" : "M"}${x(w.window_end_seconds).toFixed(1)} ${y(w.speaker_similarity).toFixed(1)}`;
+    pen = true;
+  }
+  svg.append(el("path", { class: "series", d }));
+  const markers = windows.map((w) => {
+    const marker =
+      w.status === "ok"
+        ? el("circle", { class: "dot", cx: x(w.window_end_seconds), cy: y(w.speaker_similarity), r: 3 })
+        : el("circle", { class: `missing ${w.status}`, cx: x(w.window_end_seconds), cy: naY, r: 3.5 });
+    svg.append(marker);
+    return marker;
+  });
+
+  // Hover: shade the hovered window's span, read its values out under the plot.
+  const readout = div("legend");
+  const idle = "Hover the plot to inspect a window.";
+  readout.textContent = idle;
+  let active = null;
+  const clear = () => {
+    shade.setAttribute("visibility", "hidden");
+    active?.classList.remove("active");
+    active = null;
+    readout.textContent = idle;
+  };
+  svg.addEventListener("pointermove", (event) => {
+    const box = svg.getBoundingClientRect();
+    const t = ((((event.clientX - box.left) / box.width) * W - L) / (W - L - R)) * tMax;
+    if (t < 0 || t > tMax) return clear();
+    let i = 0;
+    windows.forEach((w, j) => {
+      if (Math.abs(w.window_end_seconds - t) < Math.abs(windows[i].window_end_seconds - t)) i = j;
+    });
+    const w = windows[i];
+    shade.setAttribute("x", x(w.window_start_seconds));
+    shade.setAttribute("width", x(w.window_end_seconds) - x(w.window_start_seconds));
+    shade.setAttribute("visibility", "visible");
+    active?.classList.remove("active");
+    active = markers[i];
+    active.classList.add("active");
+    const span = `Window ${w.window_index + 1}: ${w.window_start_seconds.toFixed(1)}–${w.window_end_seconds.toFixed(1)} s`;
+    readout.textContent =
+      w.status === "ok"
+        ? `${span} · similarity ${w.speaker_similarity.toFixed(3)} · computed in ${ms(w.compute_time_ms)}`
+        : `${span} · ${w.status === "error" ? "failed" : "unavailable"}: ${w.error_message || "no score"}`;
+  });
+  svg.addEventListener("pointerleave", clear);
+
+  figure.replaceChildren(...parts, svg, readout, explain);
 }
 
 /**
@@ -697,7 +1341,7 @@ function renderF0Plot(figure, f0) {
   });
   svg.addEventListener("pointerleave", clear);
 
-  const caption = Object.assign(document.createElement("figcaption"), { textContent: `F0 contour (Hz) · ${f0.model}` });
+  const caption = plotCaption("F0 contour", `Hz · ${f0.model}`);
   // Manual alignment: move the output contour earlier/later (Shift+click for bigger steps).
   const output = series[1];
   const shiftReadout = Object.assign(document.createElement("span"), { className: "muted" });
@@ -854,9 +1498,10 @@ function renderSpectrograms(figure, spec, f0) {
   };
 
   const { fmax, range_db: rangeDb } = panels[0].spec;
-  const caption = Object.assign(document.createElement("figcaption"), {
-    textContent: `Spectrogram (0–${fmax / 1000} kHz, 25 ms window, ${rangeDb} dB range)${f0 ? ` · F0: ${f0.model}` : ""}`,
-  });
+  const caption = plotCaption(
+    "Spectrogram",
+    `0–${fmax / 1000} kHz, 25 ms window, ${rangeDb} dB range${f0 ? ` · F0: ${f0.model}` : ""}`,
+  );
   figure.replaceChildren(caption, ...panels.flatMap(draw));
 }
 
@@ -869,6 +1514,7 @@ function renderLatency(stats) {
   const items = [
     ["End-to-end (estimate)", ms(stats.totalMs), "total"],
     ["Model delay", ms(stats.algorithmicMs)],
+    ...(stats.piiHoldbackMs ? [["PII holdback", ms(stats.piiHoldbackMs)]] : []),
     ["Chunk capture", ms(stats.chunkMs)],
     ["Round trip", ms(stats.roundTripMs)],
     ["Compute / chunk", `${stats.computeMs.toFixed(1)} ms`],
@@ -895,14 +1541,22 @@ async function startStream() {
   const status = $("run-status");
   status.className = "status";
   status.textContent = "Connecting…";
+  state.piiLive = { lines: new Map(), segments: [] };
+  $("pii-live-result").hidden = true;
+  $("pii-live-player").hidden = true;
+  $("pii-live-row").hidden = true;
+  $("pii-live-warning").hidden = true;
+  $("pii-live-transcript").replaceChildren();
   const stream = new LiveStream({
     model: m.name,
     task: state.task,
     params: state.params,
-    targets: state.targets.filter((t) => t.input.value).map((t) => t.input.value.blob),
+    targets: activeTargets(),
     file: state.streamSource === "file" ? state.streamFile : null,
     monitor: $("stream-monitor").checked,
     maxSeconds: state.config.max_stream_seconds,
+    pii: livePiiOptions(),
+    onPii: onLivePii,
     onEnd: (result) => endStream(m, result),
   });
   state.stream = stream;
@@ -910,6 +1564,11 @@ async function startStream() {
   try {
     await stream.start();
     status.textContent = stream.opts.file ? `Streaming ${stream.opts.file.name}…` : "Streaming from the microphone…";
+    // Auto holdback: show the value the PII service picked (detector latency + padding).
+    if (stream.stats.piiHoldbackMs && $("live-pii-holdback-auto").checked) {
+      const v = Math.min(3000, Math.round(stream.stats.piiHoldbackMs / 50) * 50);
+      $("live-pii-holdback").value = $("live-pii-holdback-range").value = v;
+    }
     state.statsTimer = setInterval(() => renderLatency(stream.stats), 250);
   } catch (err) {
     stream.finish(err);
@@ -937,7 +1596,9 @@ function endStream(model, result) {
       output: result.output,
       model,
       meta: `${model.label} · streamed ${formatSeconds(s.sentSeconds)} · end-to-end ≈ ${Math.round(s.totalMs)} ms · RTF ${s.rtf.toFixed(2)}`,
+      offsetS: s.algorithmicMs / 1000,
     });
+    showLivePii(result, model);
   }
   updateRunButton();
 }
@@ -950,7 +1611,7 @@ async function run() {
   form.append("task", state.task);
   form.append("params", JSON.stringify(state.params));
   form.append("source", state.source.blob, "source.wav");
-  state.targets.filter((t) => t.input.value).forEach((t, i) => form.append("targets", t.input.value.blob, `target${i}.wav`));
+  activeTargets().forEach((blob, i) => form.append("targets", blob, `target${i}.wav`));
 
   $("run").disabled = true;
   status.className = "status";
@@ -987,6 +1648,8 @@ async function onSelectionChange() {
   state.targets = [];
   renderTargets();
   await renderSettings();
+  resetPii();
+  renumberSteps();
   updateRunButton();
 }
 
@@ -1025,7 +1688,21 @@ async function init() {
     $(id).addEventListener("change", () => (($(id).dataset.touched = "1"), updateMetricsButton()));
   }
   $("metric-spectrogram").addEventListener("change", updateMetricsButton);
+  for (const id of ["metric-rolling", "rolling-preset"]) $(id).addEventListener("change", updateMetricsButton);
+  for (const id of ["rolling-window", "rolling-hop"]) $(id).addEventListener("input", updateMetricsButton);
   $("compute-metrics").addEventListener("click", computeMetrics);
+  for (const id of ["pii-asr", "pii-detector"]) $(id).addEventListener("change", updatePiiButton);
+  $("pii-padding-range").addEventListener("input", () => ($("pii-padding").value = $("pii-padding-range").value));
+  $("pii-padding").addEventListener("input", () => ($("pii-padding-range").value = $("pii-padding").value));
+  $("run-pii").addEventListener("click", runPii);
+  $("live-pii-enable").addEventListener("click", () => (setLivePii(!livePiiOn()), updatePiiButton()));
+  for (const id of ["live-pii-asr", "live-pii-detector", "live-pii-holdback-auto"]) {
+    $(id).addEventListener("change", updatePiiButton);
+  }
+  $("live-pii-padding-range").addEventListener("input", () => ($("live-pii-padding").value = $("live-pii-padding-range").value));
+  $("live-pii-holdback-range").addEventListener("input", () => ($("live-pii-holdback").value = $("live-pii-holdback-range").value));
+  $("live-pii-holdback").addEventListener("input", () => ($("live-pii-holdback-range").value = $("live-pii-holdback").value));
+  $("live-pii-padding").addEventListener("input", () => ($("live-pii-padding-range").value = $("live-pii-padding").value));
   $("stream-file-button").addEventListener("click", () => $("stream-file").click());
   $("stream-file").addEventListener("change", () => {
     state.streamFile = $("stream-file").files[0] || null;
