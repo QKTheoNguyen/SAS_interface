@@ -13,7 +13,9 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
-    cpus: 8
+    # Live PII (Moonshine ASR + aligner + privacy filter) is CPU-bound: at 8 CPUs it falls behind
+    # real time and throttles the VC worker too, so streaming delay grows without bound.
+    cpus: 16
     mem_limit: 40g
     # Counts threads too: 6 workers + torch.compile/LLVM threads exceed 512 (StreamVoiceAnon aborts).
     pids_limit: 4096
